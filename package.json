@@ -1,0 +1,11 @@
+{
+  "name": "side-by-side-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Race server for Side by Side: rooms, results and reconnects over WebSocket",
+  "type": "module",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "ws": "^8.18.0" }
+}
