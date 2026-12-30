@@ -17,80 +17,92 @@ const text = (s, n) => typeof s === 'string' ? s.replace(/[\u0000-\u001f]/g, '')
 const word = (s, n = 24) => typeof s === 'string' && /^[\w-]*$/.test(s) ? s.slice(0, n) : '';
 const cleanCode = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
 const who = o => ({ said: text(o?.name, 14), car: word(o?.car), real: word(o?.real), color: word(o?.color), ready: !!o?.ready });
-const readCfg = c => ({ k: 'cfg', track: word(c?.track) || 'city', length: clamp(Math.round(+c?.length || 402), 50, 10000), laps: clamp(Math.round(+c?.laps || 3), 1, 20), deg: +c?.deg || 90, rain: clamp(+c?.rain || 0, 0, 100), air: num(c?.air) ? clamp(c.air, -10, 42) : 22, contact: !!c?.contact, fair: !!c?.fair, help: word(c?.help), deal: word(c?.deal), list: !!c?.list });
+const readCfg = c => ({ k: 'cfg', track: word(c?.track) || 'city', length: clamp(Math.round(+c?.length || 402), 50, 10000), laps: clamp(Math.round(+c?.laps || 3), 1, 20), deg: +c?.deg || 90, rain: clamp(+c?.rain || 0, 0, 100), air: num(c?.air) ? clamp(c.air, -10, 42) : 22, contact: !!c?.contact, fair: !!c?.fair, help: word(c?.help), deal: word(c?.deal), list: !!c?.list, bots: clamp(c?.bots | 0, 0, RACERS - 1), level: word(c?.level) });
+const npc = n => n && typeof n === 'object' ? { level: word(n.level), arcade: !!n.arcade, seed: num(n.seed) ? n.seed : 1, mem: n.mem && Array.isArray(n.mem.m) && n.mem.m.length === 24 && n.mem.m.every(num) ? { m: n.mem.m, n: n.mem.n | 0 } : null } : null;
 const readResult = r => r?.dnf ? { dnf: true } : r && num(r.total) && r.total > 0 ? Object.fromEntries(['total', 'et', 'rt', 'speed', 't100', 'best', 'pen'].map(k => [k, num(r[k]) ? r[k] : null])) : null;
 function readBoard(b) { const o = { wins: {}, races: [] }; if (!b || typeof b !== 'object') return o; for (const [k, v] of Object.entries(b.wins || {}).slice(0, 40)) if (num(v)) o.wins[text(k, 20)] = clamp(v | 0, 0, 9999); for (const r of (Array.isArray(b.races) ? b.races : []).slice(0, 12)) if (Array.isArray(r?.list)) o.races.push({ track: word(r.track), length: +r.length || 402, laps: +r.laps || 1, list: r.list.slice(0, RACERS).map(x => ({ n: text(x?.n, 20), t: num(x?.t) ? x.t : null, p: num(x?.p) ? x.p : 0 })) }); return o; }
 
 // ---------- Rooms
 const put = (s, m) => { if (s?.readyState === 1) s.send(typeof m === 'string' ? m : JSON.stringify(m)); };
 class Room {
-  constructor(code, cfg, board) { this.code = code; this.cfg = readCfg(cfg); this.board = readBoard(board); this.racers = new Map(); this.watchers = new Set(); this.boss = -1; this.run = null; this.fresh = new Map(); this.empty = now(); this.timer = null; this.next = 0; this.ordT = 0; rooms.set(code, this); }
+  constructor(code, cfg, board) { this.code = code; this.cfg = readCfg(cfg); this.board = readBoard(board); this.racers = new Map(); this.watchers = new Set(); this.boss = -1; this.run = null; this.fresh = new Map(); this.empty = now(); this.timer = null; this.next = 0; this.ordT = 0; this.gen = now(); this.ver = 0; rooms.set(code, this); }
   *sockets() { for (const p of this.racers.values()) if (p.ws) yield p.ws; yield* this.watchers; }
   all(m, but) { const s = JSON.stringify(m); for (const w of this.sockets()) if (w !== but) put(w, s); }
   // Everyone racing, no two names alike
-  roster() { const used = new Set(); return [...this.racers.values()].sort((a, b) => a.id - b.id).map(p => { const n = p.said || 'Player ' + (p.id + 1); let m = n, k = 2; while (used.has(m)) m = `${n} (${k++})`; used.add(m); p.name = m; return { id: p.id, name: m, car: p.car, real: p.real, color: p.color, ready: p.ready, away: !p.ws }; }); }
+  roster() { const used = new Set(); return [...this.racers.values()].sort((a, b) => a.id - b.id).map(p => { const n = p.said || 'Player ' + (p.id + 1); let m = n, k = 2; while (used.has(m)) m = `${n} (${k++})`; used.add(m); p.name = m; return { id: p.id, name: m, car: p.car, real: p.real, color: p.color, ready: p.ready, away: !p.ws && !p.bot, bot: p.bot || undefined }; }); }
+  humans() { let n = 0; for (const p of this.racers.values()) if (!p.bot) n++; return n; }
+  sendBoard(to) { const m = { k: 'board', b: this.board, v: this.ver }; to ? put(to, m) : this.all(m); }
   people() { this.all({ k: 'people', p: this.roster(), boss: this.boss }); }
   crowd() { this.all({ k: 'crowd', n: this.watchers.size }); }
   pickBoss() { const p = this.racers.get(this.boss); if (p && (p.ws || now() - p.gone < HAND_OVER)) return; const q = [...this.racers.values()].filter(x => x.ws).sort((a, b) => a.since - b.since)[0]; const id = q ? q.id : -1; if (id !== this.boss && (q || !p)) { this.boss = id; this.people(); } }
   join(ws, role, m) {
-    this.empty = 0; const token = word(m.token, 40); let p = token && [...this.racers.values()].find(x => x.token === token), back = !!p; ws.room = this;
+    this.empty = 0; if (num(m.v) && m.v > this.ver && m.v < 1e6) { this.board = readBoard(m.board); this.ver = m.v; this.sendBoard(); } /* someone comes back with newer scores than this copy has */ const token = word(m.token, 40); let p = token && [...this.racers.values()].find(x => x.token === token), back = !!p; ws.room = this;
     const old = Number.isInteger(m.id) && m.id >= 0 && m.id < RACERS && !this.racers.has(m.id) ? m.id : -1;
     if (!p && role !== 'watch' && this.revived && old >= 0) { p = { id: old, token, since: now(), lap: 0, prog: 0 }; this.racers.set(old, p); }
     if (!p && role !== 'watch') for (let id = 0; id < RACERS; id++) if (!this.racers.has(id)) { p = { id, token, since: now(), lap: 0, prog: 0 }; this.racers.set(id, p); break; }
+    if (!p && role !== 'watch') { const b = [...this.racers.values()].filter(x => x.bot && !(this.run && !this.over && this.run.ids.includes(x.id))).pop(); if (b) { this.racers.delete(b.id); p = { id: b.id, token, since: now(), lap: 0, prog: 0 }; this.racers.set(b.id, p); } } // a person takes a computer driver's seat
     if (p) { if (p.ws && p.ws !== ws) { p.ws.seat = null; p.ws.close(4001, 'opened elsewhere'); } p.ws = ws; p.gone = 0; Object.assign(p, who(m.me)); ws.seat = p; if (this.boss < 0 || this.revived && m.boss) this.boss = p.id; }
     else { if (this.watchers.size >= WATCHERS) { put(ws, { k: 'full' }); ws.close(); return; } this.watchers.add(ws); }
     const list = this.roster();
-    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, boss: this.boss, h: now() });
-    put(ws, this.cfg); put(ws, { k: 'people', p: list, boss: this.boss }); put(ws, { k: 'board', b: this.board }); if (this.run) put(ws, { k: 'start', late: true, ...this.run }); this.people(); this.crowd();
+    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, boss: this.boss, gen: this.gen, h: now() });
+    put(ws, this.cfg); put(ws, { k: 'people', p: list, boss: this.boss }); this.sendBoard(ws); if (this.run) put(ws, { k: 'start', late: true, ...this.run }); this.people(); this.crowd();
     if (!this.timer) this.timer = setInterval(() => this.tick(), 16);
   }
   part(ws, forGood) {
     if (this.watchers.delete(ws)) this.crowd(); const p = ws.seat; ws.room = ws.seat = null; if (p && p.ws === ws) { p.ws = null; p.gone = now(); if (forGood) this.drop(p); else this.people(); }
   }
-  drop(p) { const name = p.name; this.racers.delete(p.id); this.fresh.delete(p.id); this.result(p.id, { dnf: true }); this.all({ k: 'left', id: p.id, name }); if (this.boss === p.id) this.boss = -1; this.pickBoss(); this.people(); }
+  drop(p) { const name = p.name; this.racers.delete(p.id); this.fresh.delete(p.id); this.result(p.id, { dnf: true }); if (!p.bot) this.all({ k: 'left', id: p.id, name }); if (this.boss === p.id) this.boss = -1; this.pickBoss(); this.people(); }
   // After a server restart, the first player back brings the race that was running
   resume(o) { this.revived = true; if (!o || !num(o.at) || Math.abs(now() - o.at) > 3600000 || !Array.isArray(o.ids)) return; const ids = o.ids.filter((i, k, a) => Number.isInteger(i) && i >= 0 && i < RACERS && a.indexOf(i) === k).slice(0, RACERS), pick = (q, f) => Object.fromEntries(ids.filter(i => q?.[i] != null).map(i => [i, f(q[i])])); if (!ids.length) return;
-    this.run = { at: o.at, ids, names: pick(o.names, x => text(x, 20)), cars: pick(o.cars, x => text(x, 44)), deal: o.deal ? pick(o.deal, q => ({ car: word(q?.car), real: word(q?.real) })) : null, r: pick(o.r, readResult), lap: pick(o.lap, x => x | 0), sp: {} }; this.over = false; this.back = now(); }
+    this.run = { at: o.at, ids, names: pick(o.names, x => text(x, 20)), cars: pick(o.cars, x => text(x, 44)), deal: o.deal ? pick(o.deal, q => ({ car: word(q?.car), real: word(q?.real) })) : null, npc: npc(o.npc), r: pick(o.r, readResult), lap: pick(o.lap, x => x | 0), sp: {} }; this.over = false; this.back = now(); }
+  // Computer drivers, as the host wants them. Their driving comes from the host's phone
+  setBots(l) {
+    l = (Array.isArray(l) ? l : []).slice(0, RACERS); const keep = new Set(); let room = RACERS - this.humans();
+    for (const x of l) { if (room-- < 1) break; let p = Number.isInteger(x?.id) ? this.racers.get(x.id) : null; if (p && !p.bot) p = null; if (!p) { let id = Number.isInteger(x?.id) && x.id >= 0 && x.id < RACERS && !this.racers.has(x.id) ? x.id : -1; if (id < 0) for (let i = 0; i < RACERS; i++) if (!this.racers.has(i)) { id = i; break; } if (id < 0) { const old = [...this.racers.values()].find(q => q.bot && !keep.has(q.id)); if (!old) break; id = old.id; } p = { id, bot: true, since: now(), lap: 0, prog: 0 }; this.racers.set(id, p); } Object.assign(p, who(x), { ready: true }); keep.add(p.id); }
+    for (const p of [...this.racers.values()]) if (p.bot && !keep.has(p.id)) { this.racers.delete(p.id); this.result(p.id, { dnf: true }); } this.people();
+  }
   // ---------- Racing
   start(m) {
     const here = this.roster().filter(p => !p.away || m.ids?.includes(p.id)), ids = (Array.isArray(m.ids) ? m.ids : []).filter((i, k, a) => this.racers.has(i) && a.indexOf(i) === k); if (!ids.length) return; this.close(); this.back = 0;
     const pick = (o, f) => Object.fromEntries(ids.filter(i => o?.[i] !== undefined).map(i => [i, f(o[i])])), deal = m.deal ? pick(m.deal, q => ({ car: word(q?.car), real: word(q?.real) })) : null;
-    this.run = { at: now() + clamp(+m.delay || 5600, 3500, 9000), ids, names: Object.fromEntries(here.map(p => [p.id, p.name])), cars: pick(m.cars, s => text(s, 44)), deal, r: {}, lap: {}, sp: {} }; this.over = false; this.fresh.clear();
-    for (const p of this.racers.values()) { p.ready = false; p.prog = 0; p.lap = 0; } this.all({ k: 'start', ...this.run }); this.people();
+    this.run = { at: now() + clamp(+m.delay || 5600, 3500, 9000), ids, names: Object.fromEntries(here.map(p => [p.id, p.name])), cars: pick(m.cars, s => text(s, 44)), deal, npc: npc(m.npc), r: {}, lap: {}, sp: {} }; this.over = false; this.fresh.clear();
+    for (const p of this.racers.values()) { p.ready = !!p.bot; p.prog = 0; p.lap = 0; } this.all({ k: 'start', ...this.run }); this.people();
   }
   result(id, r) { const R = this.run; if (!R || this.over || !r || R.r[id] || !R.ids.includes(id)) return; R.r[id] = r; this.all({ k: 'done', id, r }); if (R.ids.every(i => R.r[i])) this.close(); }
   // Write the race into the scoreboard. Anyone without a result did not finish
   close() {
-    const R = this.run; if (!R || this.over) return; this.over = true; if (R.ids.length < 2) return; const rank = r => !r || r.dnf ? 1 : 0, L = R.ids.map(i => ({ n: R.names[i], r: R.r[i] })).sort((a, b) => rank(a.r) - rank(b.r) || (a.r?.total ?? 0) - (b.r?.total ?? 0)); if (rank(L[0].r)) return;
-    const b = this.board, strip = this.cfg.track === 'drag' || this.cfg.track === 'bend'; for (const x of L) b.wins[x.n] = b.wins[x.n] || 0; b.wins[L[0].n]++; b.races.unshift({ track: this.cfg.track, length: this.cfg.length, laps: this.cfg.laps, list: L.map(x => ({ n: x.n, t: rank(x.r) ? null : strip ? x.r.et ?? x.r.total : x.r.total, p: x.r?.pen || 0 })) }); b.races.length = Math.min(12, b.races.length);
-    const k = Object.keys(b.wins); if (k.length > 40) for (const n of k.sort((x, y) => b.wins[x] - b.wins[y]).slice(0, k.length - 40)) delete b.wins[n]; this.all({ k: 'board', b });
+    const R = this.run; if (!R || this.over) return; this.over = true; if (R.ids.length < 2) return; const rank = r => !r || r.dnf ? 1 : 0, L = R.ids.map(i => ({ n: R.names[i], r: R.r[i], bot: !!this.racers.get(i)?.bot })).sort((a, b) => rank(a.r) - rank(b.r) || (a.r?.total ?? 0) - (b.r?.total ?? 0)); if (rank(L[0].r)) return;
+    const b = this.board, strip = this.cfg.track === 'drag' || this.cfg.track === 'bend'; for (const x of L) if (!x.bot) b.wins[x.n] = b.wins[x.n] || 0; if (!L[0].bot) b.wins[L[0].n]++; this.ver++; b.races.unshift({ track: this.cfg.track, length: this.cfg.length, laps: this.cfg.laps, list: L.map(x => ({ n: x.n, t: rank(x.r) ? null : strip ? x.r.et ?? x.r.total : x.r.total, p: x.r?.pen || 0 })) }); b.races.length = Math.min(12, b.races.length);
+    const k = Object.keys(b.wins); if (k.length > 40) for (const n of k.sort((x, y) => b.wins[x] - b.wins[y]).slice(0, k.length - 40)) delete b.wins[n]; this.sendBoard();
   }
   tick() {
     const t = now(), n = Math.max(1, this.racers.size); if (t >= this.next) { this.next = Math.max(t - 20, this.next) + 1000 / rate(n); if (this.fresh.size) { const s = JSON.stringify({ k: 'w', s: [...this.fresh].flat() }); this.fresh.clear(); for (const w of this.sockets()) if (w.bufferedAmount < 60000) put(w, s); } }
     if (this.run && !this.over && t - this.ordT > 200) { this.ordT = t; const R = this.run, L = R.ids.map(i => [i, R.r[i], this.racers.get(i)?.prog || 0]).sort((a, b) => { const f = x => !x[1] ? 1 : x[1].dnf ? 2 : 0; return f(a) - f(b) || (a[1] && !a[1].dnf ? a[1].total - b[1].total : b[2] - a[2]); }); this.all({ k: 'ord', l: L.flatMap(x => [x[0], x[2]]) }); }
   }
   // Once a second: seats of people who left for good, a new host if needed, empty rooms
-  sweep() { const t = now(); if (this.back && t - this.back > KEEP_SEAT) { this.back = 0; for (const i of this.run?.ids || []) if (!this.racers.has(i)) this.result(i, { dnf: true }); } for (const p of [...this.racers.values()]) if (!p.ws && t - p.gone > KEEP_SEAT) this.drop(p); this.pickBoss(); let any = false; for (const _ of this.sockets()) { any = true; break; } if (any) this.empty = 0; else { this.empty = this.empty || t; if (this.timer) { clearInterval(this.timer); this.timer = null; } if (t - this.empty > KEEP_ROOM) rooms.delete(this.code); } }
+  sweep() { const t = now(); if (this.back && t - this.back > KEEP_SEAT) { this.back = 0; for (const i of this.run?.ids || []) if (!this.racers.has(i)) this.result(i, { dnf: true }); } for (const p of [...this.racers.values()]) if (!p.ws && !p.bot && t - p.gone > KEEP_SEAT) this.drop(p); if (this.racers.size && !this.humans()) { this.racers.clear(); this.boss = -1; } this.pickBoss(); let any = false; for (const _ of this.sockets()) { any = true; break; } if (any) this.empty = 0; else { this.empty = this.empty || t; if (this.timer) { clearInterval(this.timer); this.timer = null; } if (t - this.empty > KEEP_ROOM) rooms.delete(this.code); } }
   take(ws, m) {
-    const p = ws.seat; if (!p) return; const boss = p.id === this.boss;
+    const p = ws.seat; if (!p) return; const boss = p.id === this.boss, as = () => { if (m.as === undefined) return p; const q = this.racers.get(m.as); return boss && q?.bot ? q : null; }; // the host speaks for the computer drivers
     switch (m.k) {
       case 's': if (typeof m.d === 'string' && m.d.length === 88) { this.fresh.set(p.id, m.d); if (num(m.p)) p.prog = Math.round(m.p * 10) / 10; } break;
       case 'me': Object.assign(p, who(m)); this.people(); break;
-      case 'done': this.result(p.id, readResult(m.r)); break;
+      case 'done': { const q = as(); if (q) this.result(q.id, readResult(m.r)); break; }
+      case 'bots': if (boss) this.setBots(m.l); break;
+      case 'bp': if (boss && num(m.T) && Array.isArray(m.l) && m.l.length <= 5 * RACERS && m.l.every(num)) { for (let i = 0; i + 4 < m.l.length; i += 5) { const q = this.racers.get(m.l[i]); if (q?.bot) q.prog = m.l[i + 1]; } this.all({ k: 'bp', T: m.T, l: m.l }, ws); } break;
       case 'lap': p.lap = m.n | 0; if (this.run) this.run.lap[p.id] = p.lap; this.all({ k: 'lap', id: p.id, n: p.lap }, ws); break;
-      case 'sp': { const x = m.x, k = String(m.m).slice(0, 8); if (this.run?.ids.includes(p.id) && /^[a-z][\w.]*$/.test(k) && x && [x.t, x.g, x.v].every(num)) { const o = this.run.sp[p.id] || (this.run.sp[p.id] = {}); if (Object.keys(o).length < 45) { o[k] = { t: x.t, g: x.g, v: x.v }; this.all({ k: 'sp', id: p.id, m: k, x: o[k] }, ws); } } break; }
+      case 'sp': { const x = m.x, k = String(m.m).slice(0, 8), p = as(); if (p && this.run?.ids.includes(p.id) && /^[a-z][\w.]*$/.test(k) && x && [x.t, x.g, x.v].every(num)) { const o = this.run.sp[p.id] || (this.run.sp[p.id] = {}); if (Object.keys(o).length < 45) { o[k] = { t: x.t, g: x.g, v: x.v }; this.all({ k: 'sp', id: p.id, m: k, x: o[k] }, ws); } } break; }
       case 'dent': if (Array.isArray(m.d) && m.d.length < 2000 && m.d.every(num)) this.all({ k: 'dent', id: p.id, d: m.d }, ws); break;
       case 'again': p.ready = true; this.people(); put(this.racers.get(this.boss)?.ws, { k: 'again', name: p.name }); break;
       case 'cfg': if (boss) { this.cfg = readCfg(m); this.all(this.cfg, ws); } break;
       case 'start': if (boss) this.start(m); break;
-      case 'clear': if (boss) { this.board = { wins: {}, races: [] }; this.all({ k: 'board', b: this.board }); } break;
+      case 'clear': if (boss) { this.board = { wins: {}, races: [] }; this.ver++; this.sendBoard(); } break;
     }
   }
 }
 const newCode = () => { for (;;) { const c = Array.from({ length: 5 }, () => ABC[randomInt(ABC.length)]).join(''); if (!rooms.has(c)) return c; } };
 
 // ---------- Web address: a health check, and the list of rooms whose host chose to show them
-const listed = () => [...rooms.values()].filter(r => r.cfg.list && !r.empty && r.racers.size).slice(0, 50).map(r => ({ code: r.code, host: r.racers.get(r.boss)?.name || 'Someone', n: r.racers.size, max: RACERS, watching: r.watchers.size, track: r.cfg.track, racing: !!r.run && !r.over }));
+const listed = () => [...rooms.values()].filter(r => r.cfg.list && !r.empty && r.racers.size).slice(0, 50).map(r => ({ code: r.code, host: r.racers.get(r.boss)?.name || 'Someone', n: r.humans(), max: RACERS, watching: r.watchers.size, track: r.cfg.track, racing: !!r.run && !r.over }));
 const server = http.createServer((q, s) => {
   s.setHeader('Access-Control-Allow-Origin', '*'); s.setHeader('Cache-Control', 'no-store'); const path = (q.url || '/').split('?')[0];
   if (path === '/rooms') { s.setHeader('Content-Type', 'application/json'); s.end(JSON.stringify(listed())); return; }
@@ -107,7 +119,7 @@ wss.on('connection', ws => {
     if (m.k === 'hi') {
       if (ws.room) return; clearTimeout(hello); let r;
       if (m.make) { if (rooms.size >= MAX_ROOMS) { put(ws, { k: 'full' }); return; } r = new Room(newCode(), m.cfg, m.board); }
-      else { const c = cleanCode(m.code); r = rooms.get(c); if (!r && m.revive && c.length === 5 && rooms.size < MAX_ROOMS) { r = new Room(c, m.cfg, m.board); r.resume(m.run); } /* the server restarted: rebuild the room for people coming back */ if (!r) { put(ws, { k: 'none' }); return; } }
+      else { const c = cleanCode(m.code); r = rooms.get(c); if (r && num(m.gen) && m.gen > r.gen + 1) { rooms.delete(c); clearInterval(r.timer); for (const w of [...r.sockets()]) { w.room = w.seat = null; put(w, { k: 'none' }); } r = null; } /* an old copy of this room: the newer one is on another copy of the server */ if (!r && m.revive && c.length === 5 && rooms.size < MAX_ROOMS) { r = new Room(c, m.cfg, m.board); r.resume(m.run); } /* the server restarted: rebuild the room for people coming back */ if (!r) { put(ws, { k: 'none' }); return; } }
       r.join(ws, m.role === 'watch' ? 'watch' : 'race', m); return;
     }
     if (m.k === 'bye') { ws.room?.part(ws, true); ws.close(); return; }
