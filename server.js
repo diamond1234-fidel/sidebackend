@@ -28,7 +28,7 @@ function readBoard(b) { const o = { wins: {}, races: [] }; if (!b || typeof b !=
 // ---------- Rooms
 const put = (s, m) => { if (s?.readyState === 1) s.send(typeof m === 'string' ? m : JSON.stringify(m)); };
 class Room {
-  constructor(code, cfg, board) { this.code = code; this.cfg = readCfg(cfg); this.board = readBoard(board); this.racers = new Map(); this.watchers = new Set(); this.boss = -1; this.run = null; this.fresh = new Map(); this.empty = now(); this.timer = null; this.next = 0; this.ordT = 0; this.gen = now(); this.ver = 0; rooms.set(code, this); }
+  constructor(code, cfg, board) { this.code = code; this.cfg = readCfg(cfg); this.board = readBoard(board); this.racers = new Map(); this.watchers = new Set(); this.boss = -1; this.run = null; this.fresh = new Map(); this.empty = now(); this.timer = null; this.next = 0; this.ordT = 0; this.gen = now(); this.ver = 0; this.owner = ''; rooms.set(code, this); }
   *sockets() { for (const p of this.racers.values()) if (p.ws) yield p.ws; yield* this.watchers; }
   all(m, but) { const s = JSON.stringify(m); for (const w of this.sockets()) if (w !== but) put(w, s); }
   // Everyone racing, no two names alike
@@ -37,22 +37,26 @@ class Room {
   sendBoard(to) { const m = { k: 'board', b: this.board, v: this.ver }; to ? put(to, m) : this.all(m); }
   people() { this.all({ k: 'people', p: this.roster(), boss: this.boss }); }
   crowd() { this.all({ k: 'crowd', n: this.watchers.size }); }
-  pickBoss() { const p = this.racers.get(this.boss); if (p && (p.ws || now() - p.gone < HAND_OVER)) return; const q = [...this.racers.values()].filter(x => x.ws).sort((a, b) => a.since - b.since)[0]; const id = q ? q.id : -1; if (id !== this.boss && (q || !p)) { this.boss = id; this.people(); } }
+  pickBoss() { const p = this.racers.get(this.boss); if (p && (p.ws || now() - p.gone < HAND_OVER)) return; const q = [...this.racers.values()].filter(x => x.ws).sort((a, b) => a.since - b.since)[0]; const id = q ? q.id : -1; if (id !== this.boss && (q || !p)) { this.boss = id; this.people(); } if (q && !this.owner) this.owner = q.token; }
+  // The room belongs to whoever made it. If they drop out, someone else looks after it, and they get it back a few seconds after returning:
+  // long enough for their phone to hear where the computer drivers are, so nothing jumps
+  handBack(wait) { clearTimeout(this.giving); this.giving = setTimeout(() => { const p = [...this.racers.values()].find(x => x.token === this.owner && x.ws); if (p && this.boss !== p.id && rooms.get(this.code) === this) { this.boss = p.id; this.people(); } }, wait); }
   join(ws, role, m) {
     this.empty = 0; if (num(m.v) && m.v > this.ver && m.v < 1e6) { this.board = readBoard(m.board); this.ver = m.v; this.sendBoard(); } /* someone comes back with newer scores than this copy has */ const token = word(m.token, 40); let p = token && [...this.racers.values()].find(x => x.token === token), back = !!p; ws.room = this;
     const old = Number.isInteger(m.id) && m.id >= 0 && m.id < RACERS && !this.racers.has(m.id) ? m.id : -1;
     if (!p && role !== 'watch' && this.revived && old >= 0) { p = { id: old, token, since: now(), lap: 0, prog: 0 }; this.racers.set(old, p); }
     if (!p && role !== 'watch') for (let id = 0; id < RACERS; id++) if (!this.racers.has(id) && !this.held(id)) { p = { id, token, since: now(), lap: 0, prog: 0 }; this.racers.set(id, p); break; }
     if (!p && role !== 'watch') { const b = [...this.racers.values()].filter(x => x.bot && !(this.run && !this.over && this.run.ids.includes(x.id))).pop(); if (b) { this.racers.delete(b.id); p = { id: b.id, token, since: now(), lap: 0, prog: 0 }; this.racers.set(b.id, p); } } // a person takes a computer driver's seat
-    if (p) { if (p.ws && p.ws !== ws) { p.ws.seat = null; p.ws.close(4001, 'opened elsewhere'); } p.ws = ws; p.gone = 0; if (this.revived && num(m.prog) && m.prog > p.prog) p.prog = m.prog; Object.assign(p, who(m.me)); ws.seat = p; if (this.boss < 0 || this.revived && m.boss) this.boss = p.id; }
+    if (p) { if (p.ws && p.ws !== ws) { p.ws.seat = null; p.ws.close(4001, 'opened elsewhere'); } p.ws = ws; p.gone = 0; if (this.revived && num(m.prog) && m.prog > p.prog) p.prog = m.prog; Object.assign(p, who(m.me)); ws.seat = p; if (this.boss < 0 || this.revived && m.boss) this.boss = p.id; if (!this.owner && (this.revived ? m.own : true)) this.owner = token;
+      if (token && token === this.owner) { const racing = this.run && !this.over, other = [...this.racers.values()].find(x => x !== p && x.ws); if (this.boss === p.id && back && m.gen === undefined && racing && other) this.boss = other.id; /* a fresh page knows nothing yet */ if (this.boss !== p.id) this.handBack(racing ? 4000 : 300); } }
     else { if (this.watchers.size >= WATCHERS) { put(ws, { k: 'full' }); ws.close(); return; } this.watchers.add(ws); }
     const list = this.roster();
-    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, boss: this.boss, gen: this.gen, prog: p?.prog || 0, lap: p ? this.run?.lap[p.id] || 0 : 0, h: now() });
+    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, boss: this.boss, own: !!p && p.token === this.owner, gen: this.gen, prog: p?.prog || 0, lap: p ? this.run?.lap[p.id] || 0 : 0, h: now() });
     put(ws, this.cfg); put(ws, { k: 'people', p: list, boss: this.boss }); this.sendBoard(ws); if (this.run) put(ws, { k: 'start', late: true, ...this.run }); this.people(); this.crowd();
     if (!this.timer) this.timer = setInterval(() => this.tick(), 16);
   }
   part(ws, forGood) {
-    if (this.watchers.delete(ws)) this.crowd(); const p = ws.seat; ws.room = ws.seat = null; if (p && p.ws === ws) { p.ws = null; p.gone = now(); if (forGood) this.drop(p); else this.people(); }
+    if (this.watchers.delete(ws)) this.crowd(); const p = ws.seat; ws.room = ws.seat = null; if (p && p.ws === ws) { p.ws = null; p.gone = now(); if (forGood) { if (p.token === this.owner) this.owner = ''; this.drop(p); } else this.people(); }
   }
   drop(p) { const name = p.name; this.racers.delete(p.id); this.fresh.delete(p.id); this.result(p.id, { dnf: true }); if (!p.bot) this.all({ k: 'left', id: p.id, name }); if (this.boss === p.id) this.boss = -1; this.pickBoss(); this.people(); }
   // After a server restart, the first player back brings the race that was running
