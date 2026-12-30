@@ -17,6 +17,12 @@ Keeps the rooms, the clock, the places and the scoreboard. The game page stays o
 
 That address goes in the game's `config.js` as `SERVER`.
 
+## If it runs on Vercel
+
+- `vercel.json` sets the region. `lhr1` is London. Pick the one closest to the players.
+- Vercel closes every connection after a few minutes. The game moves to a new connection before that happens.
+- When it's busy, Vercel may run a second copy of the server. The game keeps trying until it reaches the copy with your room, but a very busy night can still cause drops. Render or another always-on host doesn't have this problem.
+
 ## Good to know
 
 - Run one copy only. Rooms live in that copy's memory, so two copies would split them.
