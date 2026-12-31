@@ -51,8 +51,8 @@ class Room {
       if (token && token === this.owner) { const racing = this.run && !this.over, other = [...this.racers.values()].find(x => x !== p && x.ws); if (this.boss === p.id && back && m.gen === undefined && racing && other) this.boss = other.id; /* a fresh page knows nothing yet */ if (this.boss !== p.id) this.handBack(racing ? 4000 : 300); } }
     else { if (this.watchers.size >= WATCHERS) { put(ws, { k: 'full' }); ws.close(); return; } this.watchers.add(ws); }
     const list = this.roster();
-    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, boss: this.boss, own: !!p && p.token === this.owner, gen: this.gen, prog: p?.prog || 0, lap: p ? this.run?.lap[p.id] || 0 : 0, h: now() });
-    put(ws, this.cfg); put(ws, { k: 'people', p: list, boss: this.boss }); this.sendBoard(ws); if (this.run) put(ws, { k: 'start', late: true, ...this.run }); this.people(); this.crowd();
+    put(ws, { k: 'role', role: p ? 'race' : 'watch', id: p ? p.id : -1, code: this.code, asked: role !== 'watch', back, can: 2 /* chat, voice, nudges */, boss: this.boss, own: !!p && p.token === this.owner, gen: this.gen, prog: p?.prog || 0, lap: p ? this.run?.lap[p.id] || 0 : 0, h: now() });
+    put(ws, this.cfg); put(ws, { k: 'people', p: list, boss: this.boss }); this.sendBoard(ws); if (this.run) put(ws, { k: 'start', late: true, ...this.run }); if (p && this.talk?.length) put(ws, { k: 'said', l: this.talk }); this.people(); this.crowd();
     if (!this.timer) this.timer = setInterval(() => this.tick(), 16);
   }
   part(ws, forGood) {
@@ -75,6 +75,8 @@ class Room {
     for (const x of l) { if (room-- < 1) break; let p = Number.isInteger(x?.id) ? this.racers.get(x.id) : null; if (p && !p.bot) p = null; if (!p) { let id = Number.isInteger(x?.id) && x.id >= 0 && x.id < RACERS && !this.racers.has(x.id) && !this.held(x.id) ? x.id : -1; if (id < 0) for (let i = 0; i < RACERS; i++) if (!this.racers.has(i) && !this.held(i)) { id = i; break; } if (id < 0) { const old = [...this.racers.values()].find(q => q.bot && !keep.has(q.id)); if (!old) break; id = old.id; } p = { id, bot: true, since: now(), lap: 0, prog: 0 }; this.racers.set(id, p); } Object.assign(p, who(x), { ready: true }); keep.add(p.id); }
     for (const p of [...this.racers.values()]) if (p.bot && !keep.has(p.id)) { this.racers.delete(p.id); this.result(p.id, { dnf: true }); } this.people();
   }
+  // Players who are here and have not said they are ready. The host counts as ready, and so does anyone whose phone has dropped out
+  waiting() { return [...this.racers.values()].filter(p => !p.bot && p.ws && !p.ready && p.id !== this.boss); }
   // ---------- Racing
   start(m) {
     const here = this.roster().filter(p => !p.away || m.ids?.includes(p.id)), ids = (Array.isArray(m.ids) ? m.ids : []).filter((i, k, a) => this.racers.has(i) && a.indexOf(i) === k); if (!ids.length) return; this.close(); this.back = 0;
@@ -109,7 +111,13 @@ class Room {
       case 'dent': if (Array.isArray(m.d) && m.d.length < 2000 && m.d.every(num)) this.all({ k: 'dent', id: p.id, d: m.d }, ws); break;
       case 'again': p.ready = true; this.people(); put(this.racers.get(this.boss)?.ws, { k: 'again', name: p.name }); break;
       case 'cfg': if (boss) { this.cfg = readCfg(m); this.all(this.cfg, ws); } break;
-      case 'start': if (boss) this.start(m); break;
+      case 'start': if (boss) { if (this.waiting().length) put(ws, { k: 'wait' }); else this.start(m); } break;
+      // The host asks everyone who isn't ready; a player asks the host to start
+      case 'nudge': { const t = now(); if (t - (p.nudged || 0) < 2000) break; p.nudged = t; const n = { k: 'nudge', name: p.name, host: boss }; if (boss) for (const q of this.waiting()) put(q.ws, n); else put(this.racers.get(this.boss)?.ws, n); break; }
+      case 'kick': { const q = boss && this.racers.get(m.id); if (!q || q.bot || q.id === this.boss) break; const w = q.ws; if (w) { w.room = w.seat = null; q.ws = null; w.close(4002, 'removed'); } this.drop(q); break; }
+      case 'say': { const t = text(m.t, 120), at = now(); p.says = (p.says || []).filter(x => at - x < 10000); if (!t || p.says.length >= 8) break; p.says.push(at); const x = { id: p.id, name: p.name, t }; (this.talk || (this.talk = [])).push(x); if (this.talk.length > 30) this.talk.shift(); for (const q of this.racers.values()) put(q.ws, { k: 'say', ...x }); break; }
+      // Voice, in pieces of a fifth of a second. Passed on and forgotten
+      case 'vo': { const at = now(); if (typeof m.d !== 'string' || m.d.length > 4400 || !/^[A-Za-z0-9+/=]*$/.test(m.d)) break; if (at - (p.vt || 0) > 2000) { p.vt = at; p.vn = 0; } if (++p.vn > 16) break; const s = JSON.stringify({ k: 'vo', id: p.id, d: m.d, e: m.e ? 1 : 0 }); for (const q of this.racers.values()) if (q !== p && q.ws && q.ws.bufferedAmount < 40000) put(q.ws, s); break; }
       case 'clear': if (boss) { this.board = { wins: {}, races: [] }; this.ver++; this.sendBoard(); } break;
     }
   }
